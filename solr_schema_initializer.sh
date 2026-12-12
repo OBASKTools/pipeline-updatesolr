@@ -8,7 +8,10 @@
 # to the ontology collection.
 #
 # Usage:
-# bash solr_post_config.sh -h localhost -p 8993
+# bash solr_schema_initializer.sh -h localhost -p 8993 -c ontology [-f changes_file]
+#
+# Existing field types, fields and copy fields are skipped, so the script can be re-run safely.
+# With -f, the number of schema changes made is written to that file.
 
 set -e
 
@@ -17,20 +20,90 @@ autocomplete_multi_val_fields=(synonym_hasExactSynonym synonym_hasNarrowSynonym 
 
 autocomplete_fields=("${autocomplete_single_val_fields[@]}" "${autocomplete_multi_val_fields[@]}")
 
-while getopts h:p:c: flag
+changes_file=""
+
+while getopts h:p:c:f: flag
 do
     case "${flag}" in
         h) host=${OPTARG};;
         p) port=${OPTARG};;
         c) collection=${OPTARG};;
-        *) echo "!!! Invalid flag. Only -h and -p flags are supported."
+        f) changes_file=${OPTARG};;
+        *) echo "!!! Invalid flag. Supported flags: -h host, -p port, -c collection, -f changes file."
     esac
 done
 
 echo "Updating $collection in server $host:$port"
 
+schema_url="http://$host:$port/solr/$collection/schema"
+changes=0
+
+# The Schema API rejects adding a field type, field or copy field that already exists
+# (HTTP 400), so every add below first checks whether the item is there and skips it if so.
+# This makes the script safe to run against a collection whose schema survived from an
+# earlier run (e.g. a persistent Solr volume).
+
+# http_status URL: prints the HTTP status of a GET (000 if Solr cannot be reached).
+http_status() {
+  curl -s -o /dev/null -w '%{http_code}' "$1"
+}
+
+# exists KIND NAME: KIND is fieldtypes or fields. Returns 0 if present, 1 if absent.
+exists() {
+  local status
+  status=$(http_status "$schema_url/$1/$2")
+  case "$status" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) echo "ERROR: unexpected HTTP status $status for $schema_url/$1/$2" >&2; exit 1 ;;
+  esac
+}
+
+# copy_field_exists SOURCE DEST
+copy_field_exists() {
+  curl -s --show-error --fail "$schema_url/copyfields?source.fl=$1&dest.fl=$2" \
+    | tr -d ' \n' | grep -q "\"dest\":\"$2\""
+}
+
+# schema_post JSON: send one Schema API command.
+schema_post() {
+  curl -X POST -H 'Content-type:application/json' --data-binary "$1" "$schema_url" --show-error --fail
+  changes=$((changes + 1))
+}
+
+# add_field_type NAME JSON
+add_field_type() {
+  if exists fieldtypes "$1"; then
+    echo "Field type $1 already exists, skipping"
+  else
+    schema_post "$2"
+  fi
+}
+
+# add_field NAME JSON
+add_field() {
+  if exists fields "$1"; then
+    echo "Field $1 already exists, skipping"
+  else
+    schema_post "$2"
+  fi
+}
+
+# add_copy_field SOURCE DEST
+add_copy_field() {
+  if copy_field_exists "$1" "$2"; then
+    echo "Copy field $1 -> $2 already exists, skipping"
+  else
+    schema_post "{
+    \"add-copy-field\":{
+    \"source\":\"$1\",
+    \"dest\":\"$2\"}
+  }"
+  fi
+}
+
 echo "Adding texEdge field type"
-curl -X POST -H 'Content-type:application/json' --data-binary "{
+add_field_type textEdge "{
   \"add-field-type\":{
     \"name\":\"textEdge\",
     \"class\":\"solr.TextField\",
@@ -53,10 +126,10 @@ curl -X POST -H 'Content-type:application/json' --data-binary "{
                     {\"class\":\"solr.LowerCaseFilterFactory\"}]
     }
   }
-}" http://$host:$port/solr/$collection/schema --show-error --fail
+}"
 
 echo "Adding textShingleEdge field type"
-curl -X POST -H 'Content-type:application/json' --data-binary "{
+add_field_type textShingleEdge "{
   \"add-field-type\":{
     \"name\":\"textShingleEdge\",
     \"class\":\"solr.TextField\",
@@ -76,10 +149,10 @@ curl -X POST -H 'Content-type:application/json' --data-binary "{
                    {\"class\":\"solr.RemoveDuplicatesTokenFilterFactory\"}]
     }
   }
-}" http://$host:$port/solr/$collection/schema --show-error --fail
+}"
 
 echo "Adding nameExact field type"
-curl -X POST -H 'Content-type:application/json' --data-binary "{
+add_field_type nameExact "{
   \"add-field-type\":{
     \"name\":\"nameExact\",
     \"class\":\"solr.TextField\",
@@ -96,10 +169,10 @@ curl -X POST -H 'Content-type:application/json' --data-binary "{
                    {\"class\":\"solr.RemoveDuplicatesTokenFilterFactory\" }]
     }
   }  
-}" http://$host:$port/solr/$collection/schema --show-error --fail
+}"
 
 echo "Adding textStart field type"
-curl -X POST -H 'Content-type:application/json' --data-binary "{
+add_field_type textStart "{
   \"add-field-type\":{
     \"name\":\"textStart\",
     \"class\":\"solr.TextField\",
@@ -119,13 +192,13 @@ curl -X POST -H 'Content-type:application/json' --data-binary "{
                    {\"class\":\"solr.RemoveDuplicatesTokenFilterFactory\"}]
     }
   }
-}" http://$host:$port/solr/$collection/schema --show-error --fail
+}"
 
 echo "Adding auto complete single value fields: ${autocomplete_single_val_fields[*]}"
 for field in "${autocomplete_single_val_fields[@]}"; do
 
   echo "Adding auto complete field e: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_e" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_e\",
        \"type\":\"textEdge\",
@@ -133,10 +206,10 @@ for field in "${autocomplete_single_val_fields[@]}"; do
        \"stored\":true,
        \"multiValued\":false
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
   echo "Adding auto complete field se: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_se" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_se\",
        \"type\":\"textShingleEdge\",
@@ -144,10 +217,10 @@ for field in "${autocomplete_single_val_fields[@]}"; do
        \"stored\":true,
        \"multiValued\":false
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
   echo "Adding auto complete field ne: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_ne" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_ne\",
        \"type\":\"nameExact\",
@@ -155,10 +228,10 @@ for field in "${autocomplete_single_val_fields[@]}"; do
        \"stored\":true,
        \"multiValued\":false
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
   echo "Adding auto complete field ts: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_ts" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_ts\",
        \"type\":\"textStart\",
@@ -167,7 +240,7 @@ for field in "${autocomplete_single_val_fields[@]}"; do
        \"multiValued\":false,
        \"omitNorms\":false
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
 done
 
@@ -175,7 +248,7 @@ echo "Adding auto complete multi value fields: ${autocomplete_multi_val_fields[*
 for field in "${autocomplete_multi_val_fields[@]}"; do
 
   echo "Adding auto complete field e: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_e" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_e\",
        \"type\":\"textEdge\",
@@ -183,10 +256,10 @@ for field in "${autocomplete_multi_val_fields[@]}"; do
        \"stored\":true,
        \"multiValued\":true
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
   echo "Adding auto complete field se: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_se" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_se\",
        \"type\":\"textShingleEdge\",
@@ -194,10 +267,10 @@ for field in "${autocomplete_multi_val_fields[@]}"; do
        \"stored\":true,
        \"multiValued\":true
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
   echo "Adding auto complete field ne: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_ne" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_ne\",
        \"type\":\"nameExact\",
@@ -205,10 +278,10 @@ for field in "${autocomplete_multi_val_fields[@]}"; do
        \"stored\":true,
        \"multiValued\":true
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
   echo "Adding auto complete field ts: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
+  add_field "${field}_autosuggest_ts" "{
     \"add-field\":{
        \"name\":\"${field}_autosuggest_ts\",
        \"type\":\"textStart\",
@@ -217,7 +290,7 @@ for field in "${autocomplete_multi_val_fields[@]}"; do
        \"multiValued\":true,
        \"omitNorms\":false
      }
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  }"
 
 done
 
@@ -225,34 +298,23 @@ echo "Copying auto complete fields: ${autocomplete_fields[*]}"
 for field in "${autocomplete_fields[@]}"; do
 
   echo "Copying auto complete field e: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
-    \"add-copy-field\":{
-    \"source\":\"${field}\",
-    \"dest\":\"${field}_autosuggest_e\"}
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  add_copy_field "${field}" "${field}_autosuggest_e"
 
   echo "Copying auto complete field se: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
-    \"add-copy-field\":{
-    \"source\":\"${field}\",
-    \"dest\":\"${field}_autosuggest_se\"}
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  add_copy_field "${field}" "${field}_autosuggest_se"
 
   echo "Copying auto complete field ne: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
-    \"add-copy-field\":{
-    \"source\":\"${field}\",
-    \"dest\":\"${field}_autosuggest_ne\"}
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  add_copy_field "${field}" "${field}_autosuggest_ne"
 
   echo "Copying auto complete field ts: ${field}"
-  curl -X POST -H 'Content-type:application/json' --data-binary "{
-    \"add-copy-field\":{
-    \"source\":\"${field}\",
-    \"dest\":\"${field}_autosuggest_ts\"}
-  }" http://$host:$port/solr/$collection/schema --show-error --fail
+  add_copy_field "${field}" "${field}_autosuggest_ts"
 
 done
 
+if [ -n "$changes_file" ]; then
+  echo "$changes" > "$changes_file"
+fi
+
+echo "Schema changes made: $changes"
 echo "successfully finished configuring solr schema with the Schema API."
 echo "SUCCESS"
